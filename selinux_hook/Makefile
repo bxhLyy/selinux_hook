@@ -1,4 +1,4 @@
-SELINUX_VERSION := 1.2.0
+SELINUX_VERSION := 1.2.1
 
 ifndef KP_DIR
     KP_DIR = ../KernelPatch

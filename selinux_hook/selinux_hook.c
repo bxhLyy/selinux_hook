@@ -3667,66 +3667,35 @@ static void uninstall_inline_hooks(void)
  * adam.detector 1.3.2's app_zygote "Socket Oracle" probes SELinux contexts via
  * setxattr("/proc/self/fd/<NETLINK_SELINUX socket>", "security.selinux", ctx)
  * and treats EACCES as "context exists" (EINVAL means invalid/absent).  That
- * path does not enter clean_eval, so the existing filters cannot hide manager
- * contexts; intercept security.selinux here and force EINVAL for the same
- * sensitive contexts (non-root callers only; stock controls like
- * u:r:app_zygote:s0 stay untouched).
+ * path does not enter clean_eval, so reuse the same dynamic clean-policy
+ * filter the other query paths use: contexts present in the live policy but
+ * absent from the clean policy snapshot (plus the existing dirtysepolicy
+ * list / manager-name substrings) are reported as EINVAL.
  */
-static bool hidden_socket_context_match(const char *value, size_t size)
-{
-    static const char *const hidden[] = {
-        "u:r:adbroot:s0",
-        "u:r:magisk:s0",
-        "u:object_r:magisk_file:s0",
-        "u:r:ksu:s0",
-        "u:object_r:ksu_file:s0",
-        "u:object_r:lsposed_file:s0",
-        "u:object_r:xposed_data:s0",
-        "u:object_r:xposed_file:s0",
-        "u:r:droidspacesd:s0",
-        "u:r:msd_app:s0",
-        "u:r:msd_daemon:s0",
-        "u:object_r:zygisk_file:s0",
-        "u:object_r:yukizygisk_file:s0",
-        "u:r:kp:s0",
-    };
-    size_t len = size;
-    size_t i;
-
-    if (!value || !len)
-        return false;
-    if (value[len - 1] == '\0')
-        len--;
-    if (!len)
-        return false;
-
-    for (i = 0; i < sizeof(hidden) / sizeof(hidden[0]); i++) {
-        const char *lit = hidden[i];
-        size_t j = 0;
-
-        while (lit[j] && j < len && value[j] == lit[j])
-            j++;
-        if (j == len && lit[j] == '\0')
-            return true;
-    }
-    return false;
-}
-
 static void before_selinux_inode_setxattr(hook_fargs5_t *a, void *u)
 {
     const char *name = (const char *)a->arg1;
     const char *value = (const char *)a->arg2;
     size_t size = (size_t)a->arg3;
+    char ctx[256];
+    size_t len;
 
     (void)u;
 
     if (current_uid() < 10000)
         return;
-    if (!name || !value || !size)
+    if (!name || !value || !size || size >= sizeof(ctx))
         return;
     if (!str_eq_lit(name, "security.selinux"))
         return;
-    if (!hidden_socket_context_match(value, size))
+
+    copy_bytes(ctx, value, size);
+    ctx[size] = '\0';
+    len = size;
+    if (len && ctx[len - 1] == '\0')
+        len--;
+
+    if (!legacy_clean_query_should_block(ctx, len, false))
         return;
 
     a->skip_origin = 1;
