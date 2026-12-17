@@ -3667,39 +3667,34 @@ static void uninstall_inline_hooks(void)
  * adam.detector 1.3.2's app_zygote "Socket Oracle" probes SELinux contexts via
  * setxattr("/proc/self/fd/<NETLINK_SELINUX socket>", "security.selinux", ctx)
  * and treats EACCES as "context exists" (EINVAL means invalid/absent).  That
- * path does not enter clean_eval, so reuse the same dynamic clean-policy
- * filter the other query paths use: contexts present in the live policy but
- * absent from the clean policy snapshot (plus the existing dirtysepolicy
- * list / manager-name substrings) are reported as EINVAL.
+ * path does not enter clean_eval, so mirror the setprocattr hooks: open the
+ * clean_eval window around the stock handler; then the policy lookup answers
+ * from the clean deep copy (manager-only contexts read as invalid / EINVAL),
+ * while stock contexts such as u:r:app_zygote:s0 keep their normal behaviour.
  */
 static void before_selinux_inode_setxattr(hook_fargs5_t *a, void *u)
 {
     const char *name = (const char *)a->arg1;
-    const char *value = (const char *)a->arg2;
-    size_t size = (size_t)a->arg3;
-    char ctx[256];
-    size_t len;
+    uid_t uid = current_uid();
 
+    a->local.data3 = 0;
+
+    if (uid < 10000 || !name || !str_eq_lit(name, "security.selinux"))
+        return;
+    if (!g_clean_route_enabled || !selinux_sepolicy_query_hooks_ready())
+        return;
+
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0)
+        a->local.data3 = 1;
+}
+
+static void after_selinux_inode_setxattr(hook_fargs5_t *a, void *u)
+{
     (void)u;
-
-    if (current_uid() < 10000)
+    if (!a->local.data3)
         return;
-    if (!name || !value || !size || size >= sizeof(ctx))
-        return;
-    if (!str_eq_lit(name, "security.selinux"))
-        return;
-
-    copy_bytes(ctx, value, size);
-    ctx[size] = '\0';
-    len = size;
-    if (len && ctx[len - 1] == '\0')
-        len--;
-
-    if (!legacy_clean_query_should_block(ctx, len, false))
-        return;
-
-    a->skip_origin = 1;
-    a->ret = -EINVAL;
+    a->local.data3 = 0;
+    selinux_sepolicy_clean_eval_leave();
 }
 
 /* Hook: security_setprocattr(lsm, name, value, size)
@@ -4443,7 +4438,8 @@ static long init(const char *args, const char *event, void *__user r)
     if (addr) {
         g_funcs[g_hooks++] = (void *)addr;
         kp_logi("[selinux_hook] hook selinux_inode_setxattr argc=5\n");
-        hook_wrap((void *)addr, 5, before_selinux_inode_setxattr, NULL, NULL);
+        hook_wrap((void *)addr, 5, before_selinux_inode_setxattr,
+                  after_selinux_inode_setxattr, NULL);
     } else {
         kp_logw("[selinux_hook] cannot find selinux_inode_setxattr\n");
     }
