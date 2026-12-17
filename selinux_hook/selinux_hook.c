@@ -71,7 +71,7 @@ KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
  * otherwise floods dmesg past real kernel faults. */
 #define selinux_hook_dbg(fmt, ...) kp_logi(fmt, ##__VA_ARGS__)
 
-static void *g_funcs[16];
+static void *g_funcs[32];
 static int g_hooks;
 struct file;
 typedef ssize_t (*sel_write_op_fn)(struct file *file, char *buf, size_t size);
@@ -555,6 +555,7 @@ static void try_complete_deferred_write_op_install(const char *reason);
 static void after_sel_mmap_handle_status(hook_fargs2_t *a, void *u);
 static void before_selinux_status_update_seqlock(hook_fargs4_t *a, void *u);
 static void before_selinux_status_update_policyload(hook_fargs4_t *a, void *u);
+static void before_selinux_inode_setxattr(hook_fargs5_t *a, void *u);
 
 /*
  * Patch the seqno field (5th whitespace-separated token, formatted as "%u")
@@ -1008,6 +1009,7 @@ static struct symbol_cache_entry g_symbol_cache[] = {
     SYMBOL_CACHE_ENTRY("selinux_status_update_policyload"),
     SYMBOL_CACHE_ENTRY("security_setprocattr"),
     SYMBOL_CACHE_ENTRY("selinux_setprocattr"),
+    SYMBOL_CACHE_ENTRY("selinux_inode_setxattr"),
     SYMBOL_CACHE_ENTRY("sel_write_access"),
     SYMBOL_CACHE_ENTRY("sel_write_context"),
     SYMBOL_CACHE_ENTRY("write_op"),
@@ -3659,6 +3661,78 @@ static void uninstall_inline_hooks(void)
 }
 
 
+/*
+ * Hook: selinux_inode_setxattr(dentry, name, value, size, flags)
+ *
+ * adam.detector 1.3.2's app_zygote "Socket Oracle" probes SELinux contexts via
+ * setxattr("/proc/self/fd/<NETLINK_SELINUX socket>", "security.selinux", ctx)
+ * and treats EACCES as "context exists" (EINVAL means invalid/absent).  That
+ * path does not enter clean_eval, so the existing filters cannot hide manager
+ * contexts; intercept security.selinux here and force EINVAL for the same
+ * sensitive contexts (non-root callers only; stock controls like
+ * u:r:app_zygote:s0 stay untouched).
+ */
+static bool hidden_socket_context_match(const char *value, size_t size)
+{
+    static const char *const hidden[] = {
+        "u:r:adbroot:s0",
+        "u:r:magisk:s0",
+        "u:object_r:magisk_file:s0",
+        "u:r:ksu:s0",
+        "u:object_r:ksu_file:s0",
+        "u:object_r:lsposed_file:s0",
+        "u:object_r:xposed_data:s0",
+        "u:object_r:xposed_file:s0",
+        "u:r:droidspacesd:s0",
+        "u:r:msd_app:s0",
+        "u:r:msd_daemon:s0",
+        "u:object_r:zygisk_file:s0",
+        "u:object_r:yukizygisk_file:s0",
+        "u:r:kp:s0",
+    };
+    size_t len = size;
+    size_t i;
+
+    if (!value || !len)
+        return false;
+    if (value[len - 1] == '\0')
+        len--;
+    if (!len)
+        return false;
+
+    for (i = 0; i < sizeof(hidden) / sizeof(hidden[0]); i++) {
+        const char *lit = hidden[i];
+        size_t j = 0;
+
+        while (lit[j] && j < len && value[j] == lit[j])
+            j++;
+        if (j == len && lit[j] == '\0')
+            return true;
+    }
+    return false;
+}
+
+static void before_selinux_inode_setxattr(hook_fargs5_t *a, void *u)
+{
+    const char *name = (const char *)a->arg1;
+    const char *value = (const char *)a->arg2;
+    size_t size = (size_t)a->arg3;
+
+    (void)u;
+
+    if (current_uid() < 10000)
+        return;
+    if (!name || !value || !size)
+        return;
+    if (!str_eq_lit(name, "security.selinux"))
+        return;
+    if (!hidden_socket_context_match(value, size))
+        return;
+
+    a->skip_origin = 1;
+    a->ret = -EINVAL;
+}
+
 /* Hook: security_setprocattr(lsm, name, value, size)
  *
  * KernelPatch parity (my_setprocattr): for app uids writing "current", enter the
@@ -4394,6 +4468,15 @@ static long init(const char *args, const char *event, void *__user r)
         }
     } else {
         kp_logw("[selinux_hook] cannot find selinux_setprocattr\n");
+    }
+
+    addr = (unsigned long)lookup_name_optional_suffix("selinux_inode_setxattr");
+    if (addr) {
+        g_funcs[g_hooks++] = (void *)addr;
+        kp_logi("[selinux_hook] hook selinux_inode_setxattr argc=5\n");
+        hook_wrap((void *)addr, 5, before_selinux_inode_setxattr, NULL, NULL);
+    } else {
+        kp_logw("[selinux_hook] cannot find selinux_inode_setxattr\n");
     }
 
     if (event_is_post_init(event) || READ_ONCE(g_selinux_ready)) {
